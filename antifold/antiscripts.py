@@ -1,12 +1,17 @@
 import glob
+import itertools
 import logging
 import os
-import re
 import sys
-import urllib.request
 import warnings
-from collections import OrderedDict
+import urllib.error
 from pathlib import Path
+
+ROOT_PATH = Path(os.path.dirname(__file__)).parent
+sys.path.insert(0, str(ROOT_PATH))
+
+import re
+from collections import OrderedDict
 
 import numpy as np
 import pandas as pd
@@ -14,53 +19,76 @@ import torch
 import torch.nn.functional as F
 from Bio import SeqIO
 from Bio.Seq import Seq
-from biotite.structure.io import load_structure
-
-ROOT_PATH = Path(os.path.dirname(__file__)).parent
-sys.path.insert(0, ROOT_PATH)
-
-import models.antifold.antifold.esm  # noqa: E402
-from models.antifold.antifold.esm_util_custom import CoordBatchConverter_mask_gpu  # noqa: E402
-from models.antifold.antifold.if1_dataset import InverseData  # noqa: E402
+import antifold.esm
+from antifold.esm.inverse_folding.util import load_structure
+from antifold.esm_util_custom import CoordBatchConverter_mask_gpu
+from antifold.if1_dataset import InverseData
 
 log = logging.getLogger(__name__)
 
 amino_list = list("ACDEFGHIKLMNPQRSTVWY")
 
+ANTIFOLD_WEIGHTS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "model.pt"
+)
+ANTIFOLD_WEIGHTS_URLS = [
+    "https://github.com/oxpig/AntiFold/releases/download/weights-v1/model.pt",
+    "https://opig.stats.ox.ac.uk/data/downloads/AntiFold/models/model.pt",
+]
+ANTIFOLD_WEIGHTS_SHA256 = "d5c442fa0372c28f4d0026d2f551b6f8ba7e7a127cb6837813a88093ed233e9e"
+
+# MPS (Apple GPU) is opt-in via --device mps, as batched predictions on MPS are unreliable
+DEFAULT_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
 IMGT_dict = {
     "all": range(1, 128 + 1),
     "allH": range(1, 128 + 1),
     "allL": range(1, 128 + 1),
-    "FWH": list(range(1, 26 + 1)) + list(range(40, 55 + 1)) + list(range(66, 104 + 1)),
-    "FWL": list(range(1, 26 + 1)) + list(range(40, 55 + 1)) + list(range(66, 104 + 1)),
-    "CDRH": list(range(27, 39)) + list(range(56, 65 + 1)) + list(range(105, 117 + 1)),
-    "CDRL": list(range(27, 39)) + list(range(56, 65 + 1)) + list(range(105, 117 + 1)),
+
+    "FWH": list(range(1, 26 + 1)) + list(range(39, 55 + 1)) + list(range(66, 104 + 1)) + list(range(118, 128 + 1)),
+    "FWL": list(range(1, 26 + 1)) + list(range(39, 55 + 1)) + list(range(66, 104 + 1)) + list(range(118, 128 + 1)),
+
+    "CDRH": list(range(27, 38 + 1)) + list(range(56, 65 + 1)) + list(range(105, 117 + 1)),
+    "CDRL": list(range(27, 38 + 1)) + list(range(56, 65 + 1)) + list(range(105, 117 + 1)),
+
     "FW1": range(1, 26 + 1),
     "FWH1": range(1, 26 + 1),
     "FWL1": range(1, 26 + 1),
-    "CDR1": range(27, 39),
-    "CDRH1": range(27, 39),
-    "CDRL1": range(27, 39),
-    "FW2": range(40, 55 + 1),
-    "FWH2": range(40, 55 + 1),
-    "FWL2": range(40, 55 + 1),
+
+    "CDR1": range(27, 38 + 1),
+    "CDRH1": range(27, 38 + 1),
+    "CDRL1": range(27, 38 + 1),
+
+    "FW2": range(39, 55 + 1),
+    "FWH2": range(39, 55 + 1),
+    "FWL2": range(39, 55 + 1),
+
     "CDR2": range(56, 65 + 1),
     "CDRH2": range(56, 65 + 1),
     "CDRL2": range(56, 65 + 1),
+
     "FW3": range(66, 104 + 1),
     "FWH3": range(66, 104 + 1),
     "FWL3": range(66, 104 + 1),
+
     "CDR3": range(105, 117 + 1),
     "CDRH3": range(105, 117 + 1),
     "CDRL3": range(105, 117 + 1),
+
     "FW4": range(118, 128 + 1),
     "FWH4": range(118, 128 + 1),
     "FWL4": range(118, 128 + 1),
 }
 
+# Positions must name a chain, since IMGT numbering repeats across heavy and light
+CHAIN_POSITIONS = re.compile(r"^([HL]):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$")
+
+# The variable domain AntiFold models, and the only positions assumed_region covers
+IMGT_POSITIONS = range(1, 128 + 1)
+
 
 def extract_chains_biotite(pdb_file):
-    """Extract chains in order"""
+    """Extract chains in order, from a PDB or CIF file"""
     structure = load_structure(pdb_file)
     return pd.unique(structure.chain_id)
 
@@ -102,9 +130,7 @@ def load_IF1_checkpoint(model, checkpoint_path: str = ""):
     # Load
     log.debug(f"Loading AntiFold model {checkpoint_path} ...")
 
-    # Check for CPU/GPU load
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    checkpoint_dict = torch.load(checkpoint_path, map_location=torch.device(device))
+    checkpoint_dict = torch.load(checkpoint_path, map_location="cpu")
 
     # PYL checkpoint ?
     if "model_state_dict" in checkpoint_dict.keys():
@@ -130,49 +156,48 @@ def load_IF1_checkpoint(model, checkpoint_path: str = ""):
     return model
 
 
-def load_model(checkpoint_path: str = ""):
+def download_antifold_weights(weights_path: str):
+    os.makedirs(os.path.dirname(weights_path), exist_ok=True)
+
+    for url in ANTIFOLD_WEIGHTS_URLS:
+        log.warning(f"Downloading AntiFold model weights from {url} to {weights_path}")
+        try:
+            torch.hub.download_url_to_file(
+                url, weights_path, hash_prefix=ANTIFOLD_WEIGHTS_SHA256
+            )
+            return
+        except (urllib.error.URLError, RuntimeError) as e:
+            log.warning(f"Unable to download AntiFold model weights from {url}: {e}")
+
+    raise Exception(
+        f"Unable to download AntiFold model weights. Please download manually from {ANTIFOLD_WEIGHTS_URLS[0]} to {weights_path}"
+    )
+
+
+def load_model(checkpoint_path: str = ANTIFOLD_WEIGHTS_PATH, device: str = DEFAULT_DEVICE):
     """Load raw/FT IF1 model"""
-
-    # Check that AntiFold weights are downloaded
-    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    model_path = f"{root_dir}/models/model.pt"
-
-    if not os.path.exists(model_path):
-        log.warning(
-            "Downloading AntiFold model weights from" +
-            f"https://opig.stats.ox.ac.uk/data/downloads/AntiFold/models/model.pt to {model_path}"
-        )
-        url = "https://opig.stats.ox.ac.uk/data/downloads/AntiFold/models/model.pt"
-        filename = model_path
-
-        os.makedirs(f"{root_dir}/models", exist_ok=True)
-        urllib.request.urlretrieve(url, filename)
-
-    if not os.path.exists(model_path) and not checkpoint_path == "ESM-IF1":
-        raise Exception(
-            f"Unable to find model weights. File does not exist: {checkpoint_path}"
-        )
 
     # Download IF1 weights
     if checkpoint_path == "ESM-IF1":
         log.info(
-            "NOTE: Loading ESM-IF1 weights instead of fine-tuned AntiFold weights"
+            f"NOTE: Loading ESM-IF1 weights instead of fine-tuned AntiFold weights"
         )
         # Suppress regression weights warning - not needed
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            model, _ = models.antifold.antifold.esm.pretrained.esm_if1_gvp4_t16_142M_UR50()
+            model, _ = antifold.esm.pretrained.esm_if1_gvp4_t16_142M_UR50()
 
     # Load AntiFold weights locally
     else:
-        model, _ = models.antifold.antifold.esm.pretrained._load_IF1_local()
-        model = load_IF1_checkpoint(model, model_path)
+        if checkpoint_path == ANTIFOLD_WEIGHTS_PATH and not os.path.exists(checkpoint_path):
+            download_antifold_weights(checkpoint_path)
+
+        model, _ = antifold.esm.pretrained._load_IF1_local()
+        model = load_IF1_checkpoint(model, checkpoint_path)
 
     # Evaluation mode when predicting
     model = model.eval()
 
-    # Send to CPU/GPU
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _ = model.to(device)
     log.info(f"Loaded model to {device}.")
 
@@ -181,6 +206,9 @@ def load_model(checkpoint_path: str = ""):
 
 def get_dataset_pdb_name_chainsname_res_posins_chains(dataset, idx):
     """Gets PDB sequence, position+insertion codes and chains from dataset"""
+
+    # PDB path
+    pdb_path = dataset.pdb_info_dict[idx]["pdb_path"]
 
     # PDB names
     pdb_name = dataset.pdb_info_dict[idx]["pdb"]
@@ -204,7 +232,7 @@ def get_dataset_pdb_name_chainsname_res_posins_chains(dataset, idx):
 def logits_to_seqprobs_list(logits, tokens):
     """Convert logits (bs x 35 x L) ot list of L x 20 seqprobs"""
 
-    alphabet = models.antifold.antifold.esm.data.Alphabet.from_architecture("invariant_gvp")
+    alphabet = antifold.esm.data.Alphabet.from_architecture("invariant_gvp")
 
     mask_gap = tokens[:, 1:] != 30  # 30 is gap
     mask_pad = tokens[:, 1:] != alphabet.padding_idx  # 1 is padding
@@ -225,10 +253,8 @@ def get_dataset_dataloader(
 ):
     """Prepares dataset/dataoader from CSV file containing PDB paths and H/L chains"""
 
-    # Set number of threads & workers
-    if num_threads >= 1:
-        torch.set_num_threads(num_threads)
-        num_threads = min(num_threads, 4)
+    # Torch thread count is set once in main; cap dataloader workers
+    num_workers = min(num_threads, 4)
 
     # Load PDB coordinates
     dataset = InverseData(
@@ -237,13 +263,13 @@ def get_dataset_dataloader(
     dataset.populate(pdbs_csv_or_dataframe, pdb_dir)
 
     # Prepare torch dataloader at specified batch size
-    alphabet = models.antifold.antifold.esm.data.Alphabet.from_architecture("invariant_gvp")
+    alphabet = antifold.esm.data.Alphabet.from_architecture("invariant_gvp")
     dataloader = torch.utils.data.DataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=False,
         collate_fn=CoordBatchConverter_mask_gpu(alphabet),
-        num_workers=num_threads,
+        num_workers=num_workers,
     )
 
     return dataset, dataloader
@@ -289,6 +315,13 @@ def dataset_dataloader_to_predictions_list(
 
         # Test forward
         with torch.no_grad():
+
+            device = next(model.parameters()).device
+            coords = coords.to(device)
+            padding_mask = padding_mask.to(device)
+            confidence = confidence.to(device)
+            tokens = tokens.to(device)
+
             prev_output_tokens = tokens[:, :-1]
             logits, extra = model.forward(  # bs x 35 x seq_len, exlude bos, eos
                 coords,
@@ -325,7 +358,7 @@ def dataset_dataloader_to_predictions_list(
     return all_seqprobs_list, all_embeddings_list
 
 
-def predictions_list_to_df_logits_list(all_seqprobs_list, dataset, dataloader):
+def predictions_list_to_df_logits_list(all_seqprobs_list, dataset, dataloader, nanobody_mode=False):
     """PDB preds list to PDB DataFrames"""
 
     # Check that dataloader and dataset match, and no random shuffling
@@ -341,7 +374,7 @@ def predictions_list_to_df_logits_list(all_seqprobs_list, dataset, dataloader):
     for idx, seq_probs in enumerate(all_seqprobs_list):
         # Get PDB sequence, position+insertion code and H+L chain idxs
         (
-            pdb_name,
+            _pdb_name,
             pdb_chainsname,
             pdb_res,
             pdb_posins,
@@ -352,7 +385,7 @@ def predictions_list_to_df_logits_list(all_seqprobs_list, dataset, dataloader):
         assert len(seq_probs) == len(pdb_posins)
 
         # Logits to DataFrame
-        alphabet = models.antifold.antifold.esm.data.Alphabet.from_architecture("invariant_gvp")
+        alphabet = antifold.esm.data.Alphabet.from_architecture("invariant_gvp")
         df_logits = pd.DataFrame(data=seq_probs, columns=alphabet.all_toks[4:25],)
 
         # Limit to 20x amino-acids probs
@@ -373,13 +406,32 @@ def predictions_list_to_df_logits_list(all_seqprobs_list, dataset, dataloader):
         df_logits.insert(4, "pdb_pos", positions)
         df_logits.insert(5, "perplexity", perplexity)
 
-        # Skip if not IMGT numbered - 10 never found in H-chain IMGT numbered PDBs
-        Hchain = pdb_chains[0]
-        Hpos = positions[pdb_chains == Hchain]
-        if 10 in Hpos and not dataset.custom_chain_mode:
-            log.error(
-                f"WARNING: PDB {pdb_name} seems to not be IMGT numbered! Output probabilities may be affected. See https://opig.stats.ox.ac.uk/webapps/sabdab-sabpred/sabpred/anarci/"
-            )
+        # Add IMGT regions to heavy (and light) chains
+        df_logits.insert(6, "assumed_region", "")
+
+        first_2_chains = pd.unique(df_logits["pdb_chain"])[:2]
+        for i, chain in enumerate(first_2_chains):
+
+            # Add heavy chain IMGT regions
+            if i == 0:
+                df_H = df_logits[df_logits["pdb_chain"] == chain]
+                for region in [
+                    "CDRH1", "CDRH2", "CDRH3",
+                    "FWH1", "FWH2", "FWH3", "FWH4",
+                ]:
+                    mask = df_H["pdb_pos"].isin(IMGT_dict[region])
+                    df_logits.loc[df_H.index[mask], "assumed_region"] = region
+
+            # Add light chain IMGT regions
+            elif i == 1 and not nanobody_mode:
+                df_L = df_logits[df_logits["pdb_chain"] == chain]
+                for region in [
+                    "CDRL1", "CDRL2", "CDRL3",
+                    "FWL1", "FWL2", "FWL3", "FWL4",
+                ]:
+                    mask = df_L["pdb_pos"].isin(IMGT_dict[region])
+                    df_logits.loc[df_L.index[mask], "assumed_region"] = region
+
         # Limit to IMGT positions only (only ones trained on)
         # imgt_mask = get_imgt_mask(df_logits, imgt_regions=["all"])
         # df_logits = df_logits[imgt_mask]
@@ -436,6 +488,7 @@ def get_pdbs_logits(
     batch_size=1,
     extract_embeddings=False,
     custom_chain_mode=False,
+    nanobody_mode=False,
     num_threads=0,
     save_flag=False,
     float_format="%.4f",
@@ -466,7 +519,7 @@ def get_pdbs_logits(
         extract_embeddings=extract_embeddings,
     )
     df_logits_list = predictions_list_to_df_logits_list(
-        predictions_list, dataset, dataloader
+        predictions_list, dataset, dataloader, nanobody_mode=nanobody_mode
     )
 
     # Save df_logits to CSVs
@@ -493,103 +546,19 @@ def calc_pos_perplexity(df):
     return perplexities.numpy()
 
 
-def sample_new_sequences_CDR(
-    df,
-    t=0.20,
-    imgt_regions=["CDR1", "CDR2", "CDR3"],
-    return_mutation_df=False,
-    limit_expected_variation=True,
-    verbose=False,
-):
-    """Samples new sequences only varying at H/L CDRs"""
-
-    def _sample_cdr_seq(df, imgt_regions, t=0.20):
-        """DF to sampled seq"""
-
-        # CDR1+2+3 mask
-        region_mask = get_imgt_mask(df, imgt_regions)
-
-        # Probabilities after scaling with temp
-        probs = get_temp_probs(df, t=t)
-        probs_cdr = probs[region_mask]
-
-        # Sampled tokens and sequence
-        sampled_tokens = torch.multinomial(probs_cdr, 1).squeeze(-1)
-        sampled_seq = np.array([amino_list[i] for i in sampled_tokens])
-
-        return sampled_seq
-
-    # Prepare to sample new H + L sequences
-    seqs = []
-    for chain in df.pdb_chain.unique():
-        dfc = df[df.pdb_chain == chain]
-        seq = get_df_seq(dfc)
-
-        if len(imgt_regions) > 0:
-            region_mask = get_imgt_mask(dfc, imgt_regions)
-            seq[region_mask] = _sample_cdr_seq(dfc, imgt_regions, t=t)
-        seqs.append(seq)
-
-    # Use for later
-    sampled_seq = np.concatenate(seqs)
-    region_mask = get_imgt_mask(df, imgt_regions)
-
-    # Mismatches vs predicted (CDR only)
-    pred_seq = get_df_seq_pred(df)
-    mismatch_idxs_pred_cdr = np.where(
-        (sampled_seq[region_mask] != pred_seq[region_mask])
-    )[0]
-
-    # Mismatches vs original (all)
-    orig_seq = get_df_seq(df)
-    mismatch_idxs_orig = np.where((sampled_seq != orig_seq))[0]
-
-    # Limit mutations (backmutate) to as many expected from temperature sampling
-    if limit_expected_variation:
-        backmutate = len(mismatch_idxs_orig) - len(mismatch_idxs_pred_cdr)
-
-        if backmutate >= 1:
-            backmutate_idxs = np.random.choice(
-                mismatch_idxs_orig, size=backmutate, replace=False
-            )
-            sampled_seq[backmutate_idxs] = orig_seq[backmutate_idxs]
-            H_sampled = sampled_seq[: len(df[df.pdb_chain == "H"])]
-            L_sampled = sampled_seq[-len(df[df.pdb_chain == "L"]):]
-
-    # Variables for calculating mismatches
-    orig_seq = get_df_seq(df)
-
-    # DataFrame with sampled mutations
-    if return_mutation_df:
-        mut_list = np.where(sampled_seq != orig_seq)[0]
-        df_mut = df.loc[
-            mut_list, ["pdb_res", "top_res", "pdb_posins", "pdb_chain"]
-        ].copy()
-        df_mut.insert(1, "aa_sampled", sampled_seq[mut_list])
-
-        return H_sampled, L_sampled, df_mut
-
-    return np.concatenate(seqs), df
-
 
 
 def sample_new_sequences_CDR_HL(
     df,
     t=0.20,
     imgt_regions=["CDR1", "CDR2", "CDR3"],
-    exclude_heavy=False,
-    exclude_light=False,
-    return_mutation_df=False,
     limit_expected_variation=True,
     verbose=False,
 ):
     """Samples new sequences only varying at H/L CDRs"""
 
-    def _sample_cdr_seq(df, imgt_regions, t=0.20):
+    def _sample_cdr_seq(df, region_mask, t=0.20):
         """DF to sampled seq"""
-
-        # CDR1+2+3 mask
-        region_mask = get_imgt_mask(df, imgt_regions)
 
         # Probabilities after scaling with temp
         probs = get_temp_probs(df, t=t)
@@ -607,18 +576,16 @@ def sample_new_sequences_CDR_HL(
     # Get H, sampling only for (CDR1, 2, 3)
     H_sampled = get_df_seq(df_H)
 
-    regions = [region for region in imgt_regions if "L" not in region]
-    if len(regions) > 0 and not exclude_heavy:
-        region_mask = get_imgt_mask(df_H, regions)
-        H_sampled[region_mask] = _sample_cdr_seq(df_H, regions, t=t)
+    region_mask = get_imgt_mask(df_H, imgt_regions)
+    if region_mask.any():
+        H_sampled[region_mask] = _sample_cdr_seq(df_H, region_mask, t=t)
 
     # Get L, sampling only for (CDR1, 2, 3)
     L_sampled = get_df_seq(df_L)
 
-    regions = [region for region in imgt_regions if "H" not in region]
-    if len(regions) > 0 and not exclude_light:
-        region_mask = get_imgt_mask(df_L, regions)
-        L_sampled[region_mask] = _sample_cdr_seq(df_L, regions, t=t)
+    region_mask = get_imgt_mask(df_L, imgt_regions)
+    if region_mask.any():
+        L_sampled[region_mask] = _sample_cdr_seq(df_L, region_mask, t=t)
 
     # Use for later
     sampled_seq = np.concatenate([H_sampled, L_sampled])
@@ -646,21 +613,135 @@ def sample_new_sequences_CDR_HL(
             H_sampled = sampled_seq[: len(df_H)]
             L_sampled = sampled_seq[-len(df_L) :]
 
-    # Variables for calculating mismatches
-    sampled_seq = np.concatenate([H_sampled, L_sampled])
+    return H_sampled, L_sampled
+
+def sample_new_sequences_CDR_H(
+    df,
+    t=0.20,
+    imgt_regions=["CDR1", "CDR2", "CDR3"],
+    limit_expected_variation=True,
+    verbose=False,
+):
+    """Samples new sequences only varying at H/L CDRs"""
+
+    def _sample_cdr_seq(df, region_mask, t=0.20):
+        """DF to sampled seq"""
+
+        # Probabilities after scaling with temp
+        probs = get_temp_probs(df, t=t)
+        probs_cdr = probs[region_mask]
+
+        # Sampled tokens and sequence
+        sampled_tokens = torch.multinomial(probs_cdr, 1).squeeze(-1)
+        sampled_seq = np.array([amino_list[i] for i in sampled_tokens])
+
+        return sampled_seq
+
+    # Prepare to sample new H + L sequences
+    df_H = get_dfs_H(df)
+
+    # Get H, sampling only for (CDR1, 2, 3)
+    H_sampled = get_df_seq(df_H)
+
+    region_mask = get_imgt_mask(df_H, imgt_regions)
+    if region_mask.any():
+        H_sampled[region_mask] = _sample_cdr_seq(df_H, region_mask, t=t)
+
+    # Use for later
+    sampled_seq = H_sampled
+    region_mask = get_imgt_mask(df, imgt_regions)
+
+    # Mismatches vs predicted (CDR only)
+    pred_seq = get_df_seq_pred(df_H)
+    mismatch_idxs_pred_cdr = np.where(
+        (sampled_seq[region_mask] != pred_seq[region_mask])
+    )[0]
+
+    # Mismatches vs original (all)
+    orig_seq = get_df_seq(df_H)
+    mismatch_idxs_orig = np.where((sampled_seq != orig_seq))[0]
+
+    # Limit mutations (backmutate) to as many expected from temperature sampling
+    if limit_expected_variation:
+        backmutate = len(mismatch_idxs_orig) - len(mismatch_idxs_pred_cdr)
+
+        if backmutate >= 1:
+            backmutate_idxs = np.random.choice(
+                mismatch_idxs_orig, size=backmutate, replace=False
+            )
+            sampled_seq[backmutate_idxs] = orig_seq[backmutate_idxs]
+            H_sampled = sampled_seq[: len(df_H)]
+
+    return H_sampled
+
+
+def sample_new_sequences_CDR(
+    df,
+    t=0.20,
+    imgt_regions=["CDR1", "CDR2", "CDR3"],
+    limit_expected_variation=True,
+    verbose=False,
+):
+    """ORDAOS FORK: samples every chain in df, at the selected positions.
+
+    Upstream samples one heavy chain (sample_new_sequences_CDR_H) or a heavy/light
+    pair (sample_new_sequences_CDR_HL). The structure worker runs custom_chain_mode
+    over whatever chains the PDB holds, so sampling has to be chain-count agnostic.
+    """
+
+    def _sample_cdr_seq(df, region_mask, t=0.20):
+        """DF to sampled seq"""
+
+        # Probabilities after scaling with temp
+        probs = get_temp_probs(df, t=t)
+        probs_cdr = probs[region_mask]
+
+        # Sampled tokens and sequence
+        sampled_tokens = torch.multinomial(probs_cdr, 1).squeeze(-1)
+        sampled_seq = np.array([amino_list[i] for i in sampled_tokens])
+
+        return sampled_seq
+
+    # Sample chain by chain, in df's own row order, so the pieces concatenate back
+    # onto the same positions
+    seqs = []
+    for chain in df["pdb_chain"].unique():
+        dfc = df[df["pdb_chain"] == chain]
+        seq = get_df_seq(dfc)
+
+        region_mask = get_imgt_mask(dfc, imgt_regions)
+        if region_mask.any():
+            seq[region_mask] = _sample_cdr_seq(dfc, region_mask, t=t)
+        seqs.append(seq)
+
+    sampled_seq = np.concatenate(seqs)
+    region_mask = get_imgt_mask(df, imgt_regions)
+
+    # Mismatches vs predicted (sampled positions only)
+    pred_seq = get_df_seq_pred(df)
+    mismatch_idxs_pred_cdr = np.where(
+        (sampled_seq[region_mask] != pred_seq[region_mask])
+    )[0]
+
+    # Mismatches vs original (all)
     orig_seq = get_df_seq(df)
+    mismatch_idxs_orig = np.where((sampled_seq != orig_seq))[0]
 
-    # DataFrame with sampled mutations
-    if return_mutation_df:
-        mut_list = np.where(sampled_seq != orig_seq)[0]
-        df_mut = df.loc[
-            mut_list, ["pdb_res", "top_res", "pdb_posins", "pdb_chain"]
-        ].copy()
-        df_mut.insert(1, "aa_sampled", sampled_seq[mut_list])
+    # Limit mutations (backmutate) to as many expected from temperature sampling.
+    # Before the upstream sync this branch wrote into sampled_seq but returned a
+    # freshly concatenated `seqs`, so backmutation was silently dropped. The
+    # structure worker always passes limit_expected_variation=False, so fixing it
+    # does not move that path.
+    if limit_expected_variation:
+        backmutate = len(mismatch_idxs_orig) - len(mismatch_idxs_pred_cdr)
 
-        return H_sampled, L_sampled, df_mut
+        if backmutate >= 1:
+            backmutate_idxs = np.random.choice(
+                mismatch_idxs_orig, size=backmutate, replace=False
+            )
+            sampled_seq[backmutate_idxs] = orig_seq[backmutate_idxs]
 
-    return H_sampled, L_sampled, df
+    return sampled_seq
 
 
 def pdb_posins_to_pos(pdb_posins):
@@ -668,21 +749,84 @@ def pdb_posins_to_pos(pdb_posins):
     return pdb_posins.astype(str).str.extract(r"(\d+)")[0].astype(int).values
 
 
-def get_imgt_mask(df, imgt_regions=["CDR1", "CDR2", "CDR3"]):
-    """Returns e.g. CDR1+2+3 mask"""
+def _parse_positions(ranges, region):
+    """'10-12,15' -> {10, 11, 12, 15}"""
 
-    positions = pdb_posins_to_pos(df["pdb_posins"])
-    region_pos_list = list()
+    positions = set()
+    for part in ranges.split(","):
+        first, _, last = part.partition("-")
+        first, last = int(first), int(last or first)
+
+        if last < first:
+            raise ValueError(
+                f"Invalid --regions range '{part}' in '{region}': end position before start"
+            )
+
+        positions |= set(range(first, last + 1))
+
+    outside = sorted(positions - set(IMGT_POSITIONS))
+    if outside:
+        raise ValueError(
+            f"--regions '{region}' asks for IMGT positions {outside} outside the "
+            f"variable domain ({IMGT_POSITIONS[0]}-{IMGT_POSITIONS[-1]}), "
+            f"which AntiFold does not model"
+        )
+
+    return positions
+
+
+def parse_regions(imgt_regions):
+    """['CDRH3', 'L:66-70'] -> {'H': {105..117}, 'L': {66..70}}"""
+
+    selected = {"H": set(), "L": set()}
 
     for region in imgt_regions:
-        if str(region) not in IMGT_dict.keys():
-            region_pos_list.extend(region)
+        match = CHAIN_POSITIONS.match(region)
+        if match:
+            chains, positions = match[1], _parse_positions(match[2], region)
+        elif region in IMGT_dict:
+            chains = "H" if "H" in region else "L" if "L" in region else "HL"
+            positions = set(IMGT_dict[region])
         else:
-            region_pos_list.extend(list(IMGT_dict[region]))
+            raise ValueError(
+                f"Invalid --regions entry '{region}'. Choose an IMGT region name "
+                f"({', '.join(IMGT_dict)}) or chain-prefixed IMGT positions, "
+                f"e.g. H:111, L:66-70 or H:10-12,15"
+            )
 
-    region_mask = pd.Series(positions).isin(region_pos_list).values
+        for chain in chains:
+            selected[chain] |= positions
 
-    return region_mask
+    return selected
+
+
+def get_imgt_mask(df, imgt_regions=["CDR1", "CDR2", "CDR3"]):
+    """Returns e.g. CDR1+2+3 mask
+
+    ORDAOS FORK: an entry may also be a bare iterable of residue positions, e.g.
+    [[27, 28, 29], [105, 106]]. Those select by position on EVERY chain in `df`,
+    including chains with no `assumed_region` (antigens, and anything past the
+    first two under custom_chain_mode). That is what the structure worker passes,
+    and it is the only way to address a chain upstream's "H:"/"L:" prefixes and
+    1-128 bound cannot reach. Named regions keep upstream's chain-aware meaning.
+    """
+
+    mask = np.zeros(len(df), dtype=bool)
+
+    named = [region for region in imgt_regions if isinstance(region, str)]
+    positional = [region for region in imgt_regions if not isinstance(region, str)]
+
+    # assumed_region (CDRH1, FWL2 ...) carries the chain, so positions stay
+    # chain-specific whether df holds the heavy chain, the light chain or both
+    if named:
+        for chain, positions in parse_regions(named).items():
+            on_chain = df["assumed_region"].str.contains(chain, regex=False).values
+            mask |= on_chain & df["pdb_pos"].isin(positions).values
+
+    for region in positional:
+        mask |= df["pdb_pos"].isin(list(region)).values
+
+    return mask
 
 
 def get_df_logits(df):
@@ -708,9 +852,15 @@ def get_dfs_HL(df):
     return df[df["pdb_chain"] == Hchain], df[df["pdb_chain"] == Lchain]
 
 
+def get_dfs_H(df):
+    """Split df into heavy and light chains"""
+    Hchain = df["pdb_chain"].unique()[0] # Assume heavy, light
+    return df[df["pdb_chain"] == Hchain]
+
+
 def get_df_seq(df):
     """Get PDB sequence"""
-    return df["pdb_res"].values
+    return df["pdb_res"].to_numpy(copy=True)
 
 
 def get_df_seq_pred(df):
@@ -723,26 +873,208 @@ def get_df_seqs_HL(df):
     df_H, df_L = get_dfs_HL(df)
     return get_df_seq(df_H), get_df_seq(df_L)
 
+def get_df_seqs_H(df):
+    """Get heavy and light chain sequences"""
+    df_H = get_dfs_H(df)
+    return get_df_seq(df_H)
+
+
+def format_mutations(df_chain, seq_orig, seq_mut, chain):
+    """['H:Y107A', 'H:S110T'] at IMGT positions, insertion codes included"""
+    return [
+        f"{chain}:{orig}{posins}{mut}"
+        for posins, orig, mut in zip(df_chain["pdb_posins"], seq_orig, seq_mut)
+        if orig != mut
+    ]
+
+
+def sample_from_df_logits_HL(
+    df_logits,
+    sample_n=1,
+    sampling_temp=0.20,
+    regions_to_mutate=["CDR1", "CDR2", "CDR3"],
+    limit_expected_variation=False,
+    verbose=False,
+    seed=42,
+):
+    # Get original H/L sequence
+    H_orig, L_orig = get_df_seqs_HL(df_logits)
+
+    # Only sampling from heavy, light chains
+    df_logits_HL = df_logits.iloc[:len(H_orig) + len(L_orig), :]
+    df_logits_HL.name = df_logits.name
+    df_H, df_L = get_dfs_HL(df_logits_HL)
+
+    if not get_imgt_mask(df_logits_HL, regions_to_mutate).any():
+        raise ValueError(
+            f"{df_logits_HL.name}: --regions {' '.join(regions_to_mutate)} selects no "
+            f"positions in this structure. Check the chain prefixes match the chains "
+            f"being run"
+        )
+
+    # Stats
+    seq = "".join(H_orig) + "".join(L_orig)
+    _, global_score = get_sequence_sampled_global_score(
+        seq, df_logits_HL, regions_to_mutate
+    )
+
+    # Save to FASTA dict
+    fasta_dict = OrderedDict()
+    _id = f"{df_logits_HL.name}"
+    desc = f", score={global_score:.4f}, global_score={global_score:.4f}, regions={regions_to_mutate}, model_name=AntiFold, seed={seed}"
+    seq = "".join(H_orig) + "/" + "".join(L_orig)
+    fasta_dict[_id] = SeqIO.SeqRecord(Seq(seq), id=_id, name="", description=desc)
+
+    if verbose:
+        log.info(f"{_id}: {desc}")
+
+    if not isinstance(sampling_temp, list):
+        sampling_temp = [sampling_temp]
+
+    # Sample sequences sample_n times per temperature
+    for seq_i, (t, n) in enumerate(
+        itertools.product(sampling_temp, range(sample_n)), start=1
+    ):
+
+        # Get mutated H/L sequence
+        H_mut, L_mut = sample_new_sequences_CDR_HL(
+            df_logits_HL,  # DataFrame with residue probabilities
+            t=t,  # Sampling temperature
+            imgt_regions=regions_to_mutate,  # Region to sample
+            limit_expected_variation=limit_expected_variation,  # Only mutate as many positions are expected from temperature
+            verbose=verbose,
+        )
+
+        # Original sequence
+        seq_orig = "".join(H_orig) + "".join(L_orig)
+
+        # Sequence recovery and mismatches
+        mutations = format_mutations(df_H, H_orig, H_mut, "H") + format_mutations(
+            df_L, L_orig, L_mut, "L"
+        )
+        seq_recovery = 1 - len(mutations) / len(seq_orig)
+
+        seq_mut = "".join(H_mut) + "".join(L_mut)
+        score_sampled, global_score = get_sequence_sampled_global_score(
+            seq_mut, df_logits_HL, regions_to_mutate
+        )
+
+        # Save to FASTA dict
+        _id = f"seq{seq_i}"
+        desc = f"T={t:.2f}, sample={n+1}, score={score_sampled:.4f}, global_score={global_score:.4f}, seq_recovery={seq_recovery:.4f}, mutations={','.join(mutations)}"
+        seq_mut = "".join(H_mut) + "/" + "".join(L_mut)
+        fasta_dict[_id] = SeqIO.SeqRecord(
+            Seq(seq_mut), id=_id, name="", description=desc
+        )
+
+        if verbose:
+            log.info(f"{_id}: {desc}")
+
+    return fasta_dict
+
+def sample_from_df_logits_H(
+    df_logits,
+    sample_n=1,
+    sampling_temp=0.20,
+    regions_to_mutate=["CDR1", "CDR2", "CDR3"],
+    limit_expected_variation=False,
+    verbose=False,
+    seed=42,
+):
+    # Get original H/L sequence
+    H_orig = get_df_seqs_H(df_logits)
+
+    # Only sampling from the heavy chain
+    df_logits_H = df_logits.iloc[:len(H_orig), :]
+    df_logits_H.name = df_logits.name
+    df_H = get_dfs_H(df_logits_H)
+
+    if not get_imgt_mask(df_logits_H, regions_to_mutate).any():
+        raise ValueError(
+            f"{df_logits_H.name}: --regions {' '.join(regions_to_mutate)} selects no "
+            f"positions in this structure. Check the chain prefixes match the chains "
+            f"being run (a single heavy chain has no L: positions)"
+        )
+
+    # Stats
+    seq = "".join(H_orig)
+    _, global_score = get_sequence_sampled_global_score(
+        seq, df_logits_H, regions_to_mutate
+    )
+
+    # Save to FASTA dict
+    fasta_dict = OrderedDict()
+    _id = f"{df_logits_H.name}"
+    desc = f", score={global_score:.4f}, global_score={global_score:.4f}, regions={regions_to_mutate}, model_name=AntiFold, seed={seed}"
+    seq = "".join(H_orig)
+    fasta_dict[_id] = SeqIO.SeqRecord(Seq(seq), id=_id, name="", description=desc)
+
+    if verbose:
+        log.info(f"{_id}: {desc}")
+
+    if not isinstance(sampling_temp, list):
+        sampling_temp = [sampling_temp]
+
+    # Sample sequences sample_n times per temperature
+    for seq_i, (t, n) in enumerate(
+        itertools.product(sampling_temp, range(sample_n)), start=1
+    ):
+
+        # Get mutated H sequence
+        H_mut = sample_new_sequences_CDR_H(
+            df_logits_H,  # DataFrame with residue probabilities
+            t=t,  # Sampling temperature
+            imgt_regions=regions_to_mutate,  # Region to sample
+            limit_expected_variation=limit_expected_variation,  # Only mutate as many positions are expected from temperature
+            verbose=verbose,
+        )
+
+        # Original sequence
+        seq_orig = "".join(H_orig)
+
+        # Sequence recovery and mismatches
+        mutations = format_mutations(df_H, H_orig, H_mut, "H")
+        seq_recovery = 1 - len(mutations) / len(seq_orig)
+
+        seq_mut = "".join(H_mut)
+        score_sampled, global_score = get_sequence_sampled_global_score(
+            seq_mut, df_logits_H, regions_to_mutate
+        )
+
+        # Save to FASTA dict
+        _id = f"seq{seq_i}"
+        desc = f"T={t:.2f}, sample={n+1}, score={score_sampled:.4f}, global_score={global_score:.4f}, seq_recovery={seq_recovery:.4f}, mutations={','.join(mutations)}"
+        seq_mut = "".join(H_mut)
+        fasta_dict[_id] = SeqIO.SeqRecord(
+            Seq(seq_mut), id=_id, name="", description=desc
+        )
+
+        if verbose:
+            log.info(f"{_id}: {desc}")
+
+    return fasta_dict
+
 
 def sample_from_df_logits(
     df_logits,
     sample_n=1,
     sampling_temp=0.20,
     regions_to_mutate=["CDR1", "CDR2", "CDR3"],
-    exclude_heavy=False,
-    exclude_light=False,
     limit_expected_variation=False,
     verbose=False,
     seed=42,
 ):
-    # Get original H/L sequence
-    # H_orig, L_orig = get_df_seqs_HL(df_logits)
+    """ORDAOS FORK: chain-count agnostic sampling, with scores on the SeqRecord.
 
-    # Only sampling from heavy, light chains
-    # df_logits_HL = df_logits.iloc[:len(H_orig) + len(L_orig), :]
-    # df_logits_HL.name = df_logits.name
+    Differs from upstream's sample_from_df_logits_HL / _H in the three ways the
+    structure worker depends on:
+      * every chain in df_logits is scored and sampled, not just H (+L);
+      * global_score and the mutation count come back as SeqRecord annotations,
+        so callers read numbers instead of parsing the description string;
+      * sequences are returned unsplit, with no "/" between chains.
+    """
 
-    # Stats
+    # Score the structure's own sequence, across every chain
     seq = "".join(df_logits.pdb_res)
     _, global_score = get_sequence_sampled_global_score(
         seq, df_logits, regions_to_mutate
@@ -752,7 +1084,13 @@ def sample_from_df_logits(
     fasta_dict = OrderedDict()
     _id = f"{df_logits.name}"
     desc = f", score={global_score:.4f}, regions={regions_to_mutate}, model_name=AntiFold, seed={seed}"
-    fasta_dict[_id] = SeqIO.SeqRecord(Seq(seq), id=_id, name="", description=desc, annotations={"global_score": global_score})
+    fasta_dict[_id] = SeqIO.SeqRecord(
+        Seq(seq),
+        id=_id,
+        name="",
+        description=desc,
+        annotations={"global_score": global_score},
+    )
 
     if verbose:
         log.info(f"{_id}: {desc}")
@@ -760,41 +1098,44 @@ def sample_from_df_logits(
     if not isinstance(sampling_temp, list):
         sampling_temp = [sampling_temp]
 
-    for t in sampling_temp:
-        # Sample sequences n times
-        for n in range(sample_n):
-            # Get mutated H/L sequence
-            seq_mut, df_mut = sample_new_sequences_CDR(
-                df_logits,  # DataFrame with residue probabilities
-                t=t,  # Sampling temperature
-                imgt_regions=regions_to_mutate,  # Region to sample
-                limit_expected_variation=limit_expected_variation,  # mutate as many positions are expected from temperature
-            )
+    # Sample sequences sample_n times per temperature. Numbering runs across the
+    # whole product: before the upstream sync the id was built from n alone, so a
+    # second temperature overwrote the first one's samples in this dict.
+    for seq_i, (t, n) in enumerate(
+        itertools.product(sampling_temp, range(sample_n)), start=1
+    ):
+        seq_mut = sample_new_sequences_CDR(
+            df_logits,  # DataFrame with residue probabilities
+            t=t,  # Sampling temperature
+            imgt_regions=regions_to_mutate,  # Positions to sample
+            limit_expected_variation=limit_expected_variation,
+        )
 
-            # Original sequence
-            seq_orig = get_df_seq(df_logits)
+        # Original sequence
+        seq_orig = get_df_seq(df_logits)
 
-            # Sequence recovery and mismatches
-            correct_matches = (seq_orig == seq_mut).sum()
-            seq_recovery = correct_matches / len(seq_orig)
-            n_mut = (seq_orig != seq_mut).sum()
+        # Sequence recovery and mismatches
+        correct_matches = (seq_orig == seq_mut).sum()
+        seq_recovery = correct_matches / len(seq_orig)
+        n_mut = (seq_orig != seq_mut).sum()
 
-            # seq_mut = "".join(H_mut) + "".join(L_mut)
-            score_sampled, global_score = get_sequence_sampled_global_score(
-                seq_mut, df_logits, regions_to_mutate
-            )
+        score_sampled, global_score = get_sequence_sampled_global_score(
+            "".join(seq_mut), df_logits, regions_to_mutate
+        )
 
-            # Save to FASTA dict
-            _id = f"{df_logits.name}__{n+1}"
-            desc = f"T={t:.2f}, sample={n+1}, score={score_sampled:.4f}, seq_recovery={seq_recovery:.4f}"
-            # seq_mut = "".join(H_mut) + "/" + "".join(L_mut)
-            fasta_dict[_id] = SeqIO.SeqRecord(
-                Seq("".join(seq_mut)), id="", name="", description=desc, 
-                annotations={"global_score": global_score, "mutations": n_mut}
-            )
+        # Save to FASTA dict
+        _id = f"{df_logits.name}__{seq_i}"
+        desc = f"T={t:.2f}, sample={n+1}, score={score_sampled:.4f}, seq_recovery={seq_recovery:.4f}"
+        fasta_dict[_id] = SeqIO.SeqRecord(
+            Seq("".join(seq_mut)),
+            id="",
+            name="",
+            description=desc,
+            annotations={"global_score": global_score, "mutations": n_mut},
+        )
 
-            if verbose:
-                log.info(f"{_id}: {desc}")
+        if verbose:
+            log.info(f"{_id}: {desc}")
 
     return fasta_dict
 

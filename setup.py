@@ -10,7 +10,7 @@ REQUIREMENTS = [i.strip() for i in open("requirements.txt").readlines()]
 
 setup(
     name="antifold",
-    version="0.3.1",
+    version="0.4.0",
     packages=find_packages(),
     description="Inverse folding of antibodies",
     url="https://github.com/oxpig/AntiFold/",
@@ -19,10 +19,11 @@ setup(
     long_description=long_description,
     long_description_content_type='text/markdown',
     install_requires=REQUIREMENTS,
+    python_requires=">=3.13",
     classifiers=[
         "Development Status :: 5 - Production/Stable",
         "Intended Audience :: Science/Research",
         "Operating System :: POSIX :: Linux",
-        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.13",
     ],
 )

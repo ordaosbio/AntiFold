@@ -1,33 +1,33 @@
 import logging
 import os
 import sys
-from argparse import ArgumentParser, RawTextHelpFormatter
-
 # import warnings
 from pathlib import Path
 
-import pandas as pd
-
 ROOT_PATH = Path(os.path.dirname(__file__)).parent
-sys.path.insert(0, ROOT_PATH)
+sys.path.insert(0, str(ROOT_PATH))
 
+from argparse import ArgumentParser, RawTextHelpFormatter
 
-from models.antifold.antifold.antiscripts import (  # noqa: E402
-    df_logits_to_logprobs,
-    extract_chains_biotite,
-    generate_pdbs_csv,
-    get_pdbs_logits,
-    load_model,
-    sample_from_df_logits,
-    write_fasta_to_dir,
-)
+import numpy as np
+import pandas as pd
+import torch
+
+from antifold.if1_dataset import get_pdb_path
+from antifold.imgt_numbering import renumber_pdbs, warn_if_not_imgt_numbered
+from antifold.antiscripts import (ANTIFOLD_WEIGHTS_PATH, DEFAULT_DEVICE,
+                                  parse_regions, df_logits_to_logprobs,
+                                  extract_chains_biotite, generate_pdbs_csv,
+                                  get_pdbs_logits, load_model,
+                                  sample_from_df_logits_HL, sample_from_df_logits_H, write_fasta_to_dir,
+                                  visualize_mutations)
 
 log = logging.getLogger(__name__)
 
 
 def cmdline_args():
     # Make parser object
-    usage = """
+    usage = f"""
 # Run AntiFold on single PDB (or CIF) file
 python antifold/main.py \
     --out_dir output/single_pdb \
@@ -52,7 +52,7 @@ python antifold/main.py \
     --custom_chain_mode
     """
     p = ArgumentParser(
-        description="Predict antibody variable domain inverse folding probabilities and sample sequences with maintained fold.\nPDB structures should be IMGT-numbered, paired heavy and light chain variable domains (positions 1-128).\n\nFor IMGT numbering PDBs use SAbDab or https://opig.stats.ox.ac.uk/webapps/sabdab-sabpred/sabpred/anarci/", # noqa: E501
+        description="Predict antibody variable domain inverse folding probabilities and sample sequences with maintained fold.\nAntibody chains are IMGT renumbered with ANARCII by default (positions 1-128); pass --skip_anarcii_numbering to use the input numbering as-is.",
         formatter_class=RawTextHelpFormatter,
         usage=usage,
     )
@@ -110,7 +110,7 @@ python antifold/main.py \
     p.add_argument(
         "--regions",
         default="CDR1 CDR2 CDR3",
-        help="Space-separated regions to mutate. Default 'CDR1 CDR2 CDR3H'",
+        help="Space-separated regions to mutate. Either IMGT region names (CDR1, CDRH3, allH) or chain-prefixed IMGT positions (H:111, L:66-70, H:10-12,15). Positions include insertion codes, so H:111 also covers 111A and 111B. Default 'CDR1 CDR2 CDR3'",
     )
 
     p.add_argument(
@@ -123,7 +123,7 @@ python antifold/main.py \
     p.add_argument(
         "--sampling_temp",
         default="0.20",
-        help="A string of temperatures e.g. '0.20 0.25 0.50' (default 0.20). Sampling temperature for amino acids. Suggested values 0.10, 0.15, 0.20, 0.25, 0.30. Higher values will lead to more diversity.", # noqa: E501
+        help="A string of temperatures e.g. '0.20 0.25 0.50' (default 0.20). Sampling temperature for amino acids. Suggested values 0.10, 0.15, 0.20, 0.25, 0.30. Higher values will lead to more diversity.",
     )
 
     p.add_argument(
@@ -148,11 +148,9 @@ python antifold/main.py \
     )
 
     p.add_argument(
-        "--exclude_heavy", action="store_true", help="Exclude heavy chain from sampling"
-    )
-
-    p.add_argument(
-        "--exclude_light", action="store_true", help="Exclude light chain from sampling"
+        "--skip_anarcii_numbering",
+        action="store_true",
+        help="Skip IMGT renumbering with ANARCII, using the input numbering as-is",
     )
 
     p.add_argument(
@@ -172,8 +170,15 @@ python antifold/main.py \
 
     p.add_argument(
         "--model_path",
-        default="",
-        help="Alternative model weights (default models/model.pt). See --use_esm_if1_weights flag to use ESM-IF1 weights instead of AntiFold", # noqa: E501
+        default=ANTIFOLD_WEIGHTS_PATH,
+        help="Alternative model weights (default models/model.pt). See --esm_if1_mode flag to use ESM-IF1 weights instead of AntiFold",
+    )
+
+    p.add_argument(
+        "--nanobody_mode",
+        default=False,
+        action="store_true",
+        help="Nanobody mode",
     )
 
     p.add_argument(
@@ -181,6 +186,12 @@ python antifold/main.py \
         default=False,
         action="store_true",
         help="Use ESM-IF1 weights instead of AntiFold",
+    )
+
+    p.add_argument(
+        "--device",
+        default=DEFAULT_DEVICE,
+        help="Device to run on: cpu, cuda or mps (default: cuda if available, else cpu)",
     )
 
     p.add_argument(
@@ -199,11 +210,10 @@ def sample_pdbs(
     sample_n=10,
     sampling_temp=0.50,
     limit_expected_variation=False,
-    exclude_heavy=False,
-    exclude_light=False,
     batch_size=1,
     extract_embeddings=False,
     custom_chain_mode=False,
+    nanobody_mode=False,
     num_threads=0,
     seed=42,
     save_flag=False,
@@ -218,7 +228,8 @@ def sample_pdbs(
         batch_size=batch_size,
         extract_embeddings=extract_embeddings,
         custom_chain_mode=custom_chain_mode,
-        seed=42,
+        nanobody_mode=nanobody_mode,
+        seed=seed,
         num_threads=num_threads,
     )
 
@@ -226,15 +237,29 @@ def sample_pdbs(
         # Sample from output probabilities
         pdb_output_dict = {}
         for df_logits in df_logits_list:
-            # Sample 10 sequences with a temperature of 0.50
-            fasta_dict = sample_from_df_logits(
-                df_logits,
-                sample_n=sample_n,
-                sampling_temp=sampling_temp,
-                regions_to_mutate=regions_to_mutate,
-                limit_expected_variation=False,
-                verbose=True,
-            )
+
+            if nanobody_mode:
+                # Sample 10 sequences with a temperature of 0.50
+                fasta_dict = sample_from_df_logits_H(
+                    df_logits,
+                    sample_n=sample_n,
+                    sampling_temp=sampling_temp,
+                    regions_to_mutate=regions_to_mutate,
+                    limit_expected_variation=limit_expected_variation,
+                    verbose=True,
+                    seed=seed,
+                )
+            else:
+                # Sample 10 sequences with a temperature of 0.50
+                fasta_dict = sample_from_df_logits_HL(
+                    df_logits,
+                    sample_n=sample_n,
+                    sampling_temp=sampling_temp,
+                    regions_to_mutate=regions_to_mutate,
+                    limit_expected_variation=limit_expected_variation,
+                    verbose=True,
+                    seed=seed,
+                )
 
             pdb_output_dict[df_logits.name] = {
                 "sequences": fasta_dict,
@@ -256,9 +281,9 @@ def check_valid_input(args):
     # Check either: PDB file, PDB dir or PDBs CSV inputted
     if not (args.pdb_file or args.pdb_dir):
         log.error(
-            """Please choose one of:
+            f"""Please choose one of:
         1) PDB file (--pdb_file). We heavily recommend specifying --heavy_chain [letter] and --light_chain [letter]
-        2) PDB directory (--pdb_dir) and CSV file (--pdbs_csv) with columns for PDB names (pdb), H and L chains 
+        2) PDB directory (--pdb_dir) and CSV file (--pdbs_csv) with columns for PDB names (pdb), H (Hchain) and L (Lchain) chains
         3) PDB directory (--pdb_dir). Warning: Will assume 1st chain is heavy, 2nd chain is light
         """
         )
@@ -272,7 +297,7 @@ def check_valid_input(args):
                 f"WARNING: Heavy/light chain(s) not specified for {_pdb}. Assuming 1st chain heavy, 2nd chain light."
             )
             log.warning(
-                "WARNING: Specify manually with e.g. --heavy_chain H --light_chain L"
+                f"WARNING: Specify manually with e.g. --heavy_chain H --light_chain L"
             )
 
     # Option 2: Check PDBs in PDB dir and CSV formatted correctly
@@ -283,47 +308,42 @@ def check_valid_input(args):
 
         # Check CSV formatting
         df = pd.read_csv(args.pdbs_csv, comment="#")
-        if (
-            not df.columns.isin(["pdb", "Hchain", "Lchain"]).sum() >= 3
-            and not args.custom_chain_mode
-        ):
+        if "pdb" not in df.columns or not [c for c in df.columns[1:] if "chain" in c]:
             log.error(
-                "Multi-PDB input: Please specify CSV  with columns ['pdb', 'Hchain', 'Lchain']" +
-                 "with PDB names (no extension), H and L chains"
+                f"Multi-PDB input: {args.pdbs_csv} needs a 'pdb' column followed by one "
+                f"chain column per chain to run, heavy chain first "
+                f"(conventionally 'Hchain', 'Lchain')"
             )
-            log.error(f"CSV columns: {df.columns}")
+            log.error(f"CSV columns: {list(df.columns)}")
             sys.exit(1)
 
-        # Check PDBs exist
-        missing = 0
-        for i, _pdb in enumerate(df["pdb"].values):
-            pdb_path = f"{args.pdb_dir}/{_pdb}.pdb"
-
-            # Check for PDB/CIF file
-            pdb_path = (
-                pdb_path if os.path.exists(pdb_path) else f"{args.pdb_dir}/{_pdb}.cif"
-            )
-
-            if not os.path.exists(pdb_path):
-                log.warning(
-                    f"WARNING: Unable to find PDB/CIF file ({missing+1}): {pdb_path}"
-                )
-                missing += 1
-
-        if missing >= 1:
-            log.error(
-                f"WARNING: Missing {missing} PDB/CIFs specified in {args.pdbs_csv} but not found in {args.pdb_dir}"
-            )
-            sys.exit(1)
+        # Check PDBs exist before loading the model
+        for _pdb in df["pdb"]:
+            get_pdb_path(args.pdb_dir, _pdb)
 
     # Option 3: PDB directory only, infer chains
     elif args.pdb_dir:
         _dir = os.path.dirname(args.pdb_dir)
         log.warning(
-            f"WARNING: Heavy/light chains not specified for PDB/CIF files in folder {_dir}." +
-            "Assuming 1st chain heavy, 2nd chain light."
+            f"WARNING: Heavy/light chains not specified for PDB/CIF files in folder {_dir}. Assuming 1st chain heavy, 2nd chain light."
         )
-        log.warning("WARNING: Specify manually with --pdbs_csv CSV file")
+        log.warning(f"WARNING: Specify manually with --pdbs_csv CSV file")
+
+    # Chains the user named are checked to be antibody chains; guessed ones are not
+    args.chains_specified = bool(
+        args.heavy_chain or args.nanobody_chain or args.pdbs_csv
+    )
+
+    # Regions are IMGT names (CDR1, CDRH3, allH) or chain-prefixed IMGT positions (H:111)
+    args.regions_to_mutate = args.regions.split(" ")
+    try:
+        parse_regions(args.regions_to_mutate)
+    except ValueError as e:
+        log.error(
+            f"{e}\n        Nb: design a single chain with e.g. allH, allL, CDRH, "
+            f"CDRL or an H:/L: prefix"
+        )
+        sys.exit(1)
 
     # ESM-IF1 mode
     if args.esm_if1_mode:
@@ -344,15 +364,10 @@ def main(args):
     # Create output directory
     os.makedirs(args.out_dir, exist_ok=True)
 
-    # Try reading in regions
-    regions_to_mutate = []
-    for region in args.regions.split(" "):
-        # Either interpret as positions (ints)
-        try:
-            regions_to_mutate.append(int(region))
-        # Or as regions (strings)
-        except ValueError:
-            regions_to_mutate.append(region)
+    # Torch thread count reorders float summation, so fix it once for every model
+    if args.num_threads >= 1:
+        torch.set_num_threads(args.num_threads)
+    args.num_threads = torch.get_num_threads()
 
     # Try reading in sampling temperatures
     try:
@@ -371,13 +386,15 @@ def main(args):
         # Nanobody requires custom_chain_mode
         if args.nanobody_chain:
             args.custom_chain_mode = True
+            args.nanobody_mode = True
             args.heavy_chain = args.nanobody_chain
 
-        # No chains specified, assume 1st heavy, 2nd light (unless single-chain mode)
+        # No chains specified, assume 1st heavy, 2nd light. ANARCII corrects this
+        # unless --skip_anarcii_numbering is set
         elif not args.heavy_chain:
-            args.heavy_chain, args.light_chain = extract_chains_biotite(args.pdb_file)[
-                :2
-            ]
+            chains = extract_chains_biotite(args.pdb_file)
+            args.heavy_chain = chains[0]
+            args.light_chain = chains[1] if len(chains) > 1 else None
             log.warning(
                 f"{_pdb}: assuming heavy_chain {args.heavy_chain}, light_chain {args.light_chain}"
             )
@@ -419,35 +436,46 @@ def main(args):
     # Extra: Sample sequences with num_seq_per_target >= 1
     if args.num_seq_per_target >= 1:
         log.info(
-            f"Will sample {args.num_seq_per_target} sequences from {len(pdbs_csv.values)}" + 
-            "PDBs at temperature(s) {args.sampling_temp} and regions: {regions_to_mutate}"
+            f"Will sample {args.num_seq_per_target} sequences from {len(pdbs_csv.values)} PDBs at temperature(s) {args.sampling_temp} and regions: {args.regions_to_mutate}"
+        )
+
+    # IMGT renumber antibody chains, so region masks read off correct positions
+    if args.skip_anarcii_numbering:
+        warn_if_not_imgt_numbered(pdbs_csv, pdb_dir, args.custom_chain_mode)
+    else:
+        pdbs_csv, pdb_dir = renumber_pdbs(
+            pdbs_csv,
+            pdb_dir,
+            out_dir=f"{args.out_dir}/imgt_numbered",
+            nanobody_mode=args.nanobody_mode,
+            chains_specified=args.chains_specified,
+            custom_chain_mode=args.custom_chain_mode,
+            device=args.device,
+            num_threads=args.num_threads,
         )
 
     # Load AntiFold or ESM-IF1 model
     # Infer model from file path
-    model = load_model(args.model_path)
+    model = load_model(args.model_path, device=args.device)
 
     # Get dict with PDBs, sampled sequences and logits / log_odds DataFrame
     pdb_output_dict = sample_pdbs(
         model=model,
         pdbs_csv_or_dataframe=pdbs_csv,
         pdb_dir=pdb_dir,
-        regions_to_mutate=regions_to_mutate,
+        regions_to_mutate=args.regions_to_mutate,
         out_dir=args.out_dir,
         sample_n=args.num_seq_per_target,
         sampling_temp=args.sampling_temp,
         limit_expected_variation=args.limit_variation,
-        exclude_heavy=args.exclude_heavy,
-        exclude_light=args.exclude_light,
         batch_size=args.batch_size,
         extract_embeddings=args.extract_embeddings,
         custom_chain_mode=args.custom_chain_mode,
+        nanobody_mode=args.nanobody_mode,
         num_threads=args.num_threads,
         seed=args.seed,
         save_flag=True,
     )
-
-    return pdb_output_dict
 
 
 if __name__ == "__main__":
@@ -478,9 +506,10 @@ if __name__ == "__main__":
 
     # Check valid input
     try:
-        log.info("Running inverse folding on PDB/CIFs ...")
+        log.info(f"Running inverse folding on PDB/CIFs ...")
         check_valid_input(args)
         main(args)
 
     except Exception as E:
         log.exception(f"Prediction encountered an unexpected error: {E}")
+        sys.exit(1)

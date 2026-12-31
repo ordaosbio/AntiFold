@@ -9,15 +9,14 @@ from typing import List
 
 import biotite.structure
 import numpy as np
-from models.antifold.antifold.esm.inverse_folding.util import (
-    get_encoder_output, get_sequence_loss, load_structure
-)
-
 # import torch
 from biotite.sequence import ProteinSequence
-
 # from biotite.structure.residues import get_residues
 from biotite.structure.residues import get_residue_starts
+
+from antifold.esm.inverse_folding.util import (get_encoder_output,
+                                               get_sequence_loss,
+                                               load_structure)
 
 
 def get_atom_coords_residuewise(atoms: List[str], struct: biotite.structure.AtomArray):
@@ -73,7 +72,16 @@ def extract_coords_from_structure(structure: biotite.structure.AtomArray):
     """
     coords = get_atom_coords_residuewise(["N", "CA", "C"], structure)
     res_pos, res_posinschain, res_3letter = get_residues_imgt(structure)
-    seq = "".join([ProteinSequence.convert_letter_3to1(r) for r in res_3letter])
+    try:
+        seq = "".join([ProteinSequence.convert_letter_3to1(r) for r in res_3letter])
+    except KeyError as e:
+        residue = e.args[0]
+        position = res_posinschain[list(res_3letter).index(residue)]
+        raise ValueError(
+            f"Unsupported residue {residue} at position {position} (IMGT position + chain). "
+            "AntiFold supports the 20 standard amino acids (plus MSE, SEC and UNK). "
+            "Please replace modified residues with their standard counterparts (e.g. SEP -> SER)."
+        ) from e
     return coords, seq, res_pos, res_posinschain
 
 
@@ -202,7 +210,7 @@ def concatenate_coords_HL(
 
     if not len(seq_str) == len(coords_concatenated) == len(pos_concatenated):
         print(
-            f"Length mismatch: {len(seq_str)} {len(coords_concatenated)} {len(pos_concatenated)}"
+            f"Length mismatch: seq_str {len(seq_str)} coords_concatenated {len(coords_concatenated)} pos_concatenated {len(pos_concatenated)}"
         )
         raise ValueError
 
@@ -263,7 +271,7 @@ def concatenate_coords_any(
 
     if not len(seq_str) == len(coords_concatenated) == len(pos_concatenated):
         print(
-            f"Length mismatch: {len(seq_str)} {len(coords_concatenated)} {len(pos_concatenated)}"
+            f"Length mismatch: seq_str {len(seq_str)} coords_concatenated {len(coords_concatenated)} pos_concatenated {len(pos_concatenated)}"
         )
         raise ValueError
 

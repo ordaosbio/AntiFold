@@ -6,12 +6,13 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
-from models.antifold.antifold.esm.modules import SinusoidalPositionalEmbedding
 from torch import Tensor
+
+from antifold.esm.modules import SinusoidalPositionalEmbedding
 
 from .transformer_layer import TransformerDecoderLayer
 
@@ -175,15 +176,17 @@ class TransformerDecoder(nn.Module):
         if prev_output_tokens.eq(self.padding_idx).any():
             self_attn_padding_mask = prev_output_tokens.eq(self.padding_idx)
 
+        # decoder layers
+        attn: Optional[Tensor] = None
         # Include encoder output #MH
         inner_states: List[Optional[Tensor]] = [enc, x]
-        for _, layer in enumerate(self.layers):
+        for idx, layer in enumerate(self.layers):
             if incremental_state is None:
                 self_attn_mask = self.buffered_future_mask(x)
             else:
                 self_attn_mask = None
 
-            x, _, _ = layer(
+            x, layer_attn, _ = layer(
                 x,
                 enc,
                 padding_mask,

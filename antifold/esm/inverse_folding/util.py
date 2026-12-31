@@ -3,17 +3,22 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
+import math
 from typing import List, Sequence, Tuple
 
 import biotite.structure
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from models.antifold.antifold.esm.data import BatchConverter
+import torch.utils.data as data
 from biotite.sequence import ProteinSequence
-from biotite.structure import filter_backbone, get_chains
+from biotite.structure import filter_peptide_backbone, get_chains
 from biotite.structure.io import pdb, pdbx
 from biotite.structure.residues import get_residues
+
+from antifold.esm.data import BatchConverter
 
 
 def load_structure(fpath, chain=None):
@@ -26,13 +31,13 @@ def load_structure(fpath, chain=None):
     """
     if fpath.endswith("cif"):
         with open(fpath) as fin:
-            pdbxf = pdbx.PDBxFile.read(fin)
-        structure = pdbx.get_structure(pdbxf, model=1)
+            ciff = pdbx.CIFFile.read(fin)
+        structure = pdbx.get_structure(ciff, model=1)
     elif fpath.endswith("pdb"):
         with open(fpath) as fin:
             pdbf = pdb.PDBFile.read(fin)
         structure = pdb.get_structure(pdbf, model=1)
-    bbmask = filter_backbone(structure)
+    bbmask = filter_peptide_backbone(structure)
     structure = structure[bbmask]
     all_chains = get_chains(structure)
     if len(all_chains) == 0:
@@ -191,6 +196,7 @@ def rbf(values, v_min, v_max, n_bins=16):
     rbf_centers = torch.linspace(v_min, v_max, n_bins, device=values.device)
     rbf_centers = rbf_centers.view([1] * len(values.shape) + [-1])
     rbf_std = (v_max - v_min) / n_bins
+    v_expand = torch.unsqueeze(values, -1)
     z = (values.unsqueeze(-1) - rbf_centers) / rbf_std
     return torch.exp(-(z**2))
 
