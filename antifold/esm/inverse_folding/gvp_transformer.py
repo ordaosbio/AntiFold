@@ -3,14 +3,21 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import argparse
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from torch import nn
+from torch import Tensor, nn
 
+from antifold.esm.data import Alphabet
+
+from .features import DihedralFeatures
+from .gvp_encoder import GVPEncoder
 from .gvp_transformer_encoder import GVPTransformerEncoder
+from .gvp_utils import unflatten_graph
 from .transformer_decoder import TransformerDecoder
-from .util import CoordBatchConverter
+from .util import CoordBatchConverter, rotate
 
 
 class GVPTransformerModel(nn.Module):
